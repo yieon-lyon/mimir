@@ -60,13 +60,13 @@ func (i *Ingester) ActiveSeries(request *client.ActiveSeriesRequest, stream clie
 	if err != nil {
 		return fmt.Errorf("error getting index: %w", err)
 	}
+	defer idx.Close()
 
 	isNativeHistogram := request.GetType() == client.NATIVE_HISTOGRAM_SERIES
-	if native, ok := idx.(activeSeriesIndex); ok && !db.trackerActive() && !hasShardMatcher(matchers) {
-		// An engine that keeps the active series in its series lists them in a pass over the matchers' series, where each
-		// was looked up twice, for whether it's active and for its labels.
+	if fast, ok := idx.(activeSeriesIndex); ok && !hasShardMatcher(matchers) {
+		// Sharded queries still need the postings path to apply the shard matcher.
 		return sendActiveSeries(stream, isNativeHistogram, func(visit func([]mimirpb.LabelAdapter, int) error) error {
-			return native.ActiveSeriesMatching(ctx, matchers, db.activeCutoff(time.Now()).UnixMilli(), isNativeHistogram, visit)
+			return fast.ActiveSeriesMatching(ctx, matchers, isNativeHistogram, visit)
 		})
 	}
 	postings, err := getPostings(ctx, db, idx, matchers, isNativeHistogram)
@@ -119,8 +119,8 @@ func (i *Ingester) ActiveSeries(request *client.ActiveSeriesRequest, stream clie
 }
 
 func getPostings(ctx context.Context, db *userTSDB, idx tsdb.IndexReader, matchers []*labels.Matcher, isNativeHistogram bool) (activeseries.BucketCountPostings, error) {
-	if db.activeSeries == nil {
-		return nil, fmt.Errorf("active series tracker is not initialized")
+	if db.db == nil {
+		return nil, fmt.Errorf("tenant engine is not initialized")
 	}
 
 	shard, matchers, err := sharding.RemoveShardFromMatchers(matchers)
@@ -132,9 +132,9 @@ func getPostings(ctx context.Context, db *userTSDB, idx tsdb.IndexReader, matche
 	if shard != nil && matchAllSeries(matchers) {
 		postings = db.Head().ShardSeries(shard.ShardIndex, shard.ShardCount)
 	} else {
-		if native, ok := idx.(nativeMatchersIndex); ok {
+		if fast, ok := idx.(nativeMatchersIndex); ok {
 			// An index that selects by matchers itself doesn't read every series with a label for each regex or negation.
-			postings, err = native.PostingsForMatchersNative(ctx, matchers...)
+			postings, err = fast.PostingsForMatchersNative(ctx, matchers...)
 		} else {
 			postings, err = tsdb.PostingsForMatchers(ctx, idx, matchers...)
 		}
@@ -146,7 +146,7 @@ func getPostings(ctx context.Context, db *userTSDB, idx tsdb.IndexReader, matche
 		}
 	}
 
-	activeRefs := db.activeRefs(time.Now())
+	activeRefs := db.db.activeRefs(time.Now())
 	if isNativeHistogram {
 		return activeseries.NewNativeHistogramPostings(activeRefs, postings), nil
 	}
@@ -154,10 +154,9 @@ func getPostings(ctx context.Context, db *userTSDB, idx tsdb.IndexReader, matche
 	return &ZeroBucketCountPostings{*activeseries.NewPostings(activeRefs, postings)}, nil
 }
 
-// activeSeriesIndex is an index of an engine that keeps the active series in its series, which lists the ones matching
-// matchers that were ingested since cutoffMs, with their native histogram bucket counts.
+// The index applies the same activity cutoff as the engine's membership lookups.
 type activeSeriesIndex interface {
-	ActiveSeriesMatching(ctx context.Context, matchers []*labels.Matcher, cutoffMs int64, nativeHistograms bool, visit func(lbls []mimirpb.LabelAdapter, buckets int) error) error
+	ActiveSeriesMatching(ctx context.Context, matchers []*labels.Matcher, nativeHistograms bool, visit func(lbls []mimirpb.LabelAdapter, buckets int) error) error
 }
 
 func hasShardMatcher(matchers []*labels.Matcher) bool {
@@ -265,10 +264,8 @@ func held[T any](kept, used []T) []T {
 	return used
 }
 
-// activeLabelValueIndex is an index of an engine that keeps the active series in its series, which tells whether a series
-// with the label's value was ingested since cutoffMs.
 type activeLabelValueIndex interface {
-	IsLabelValueActive(ctx context.Context, name, value string, cutoffMs int64) (bool, error)
+	IsLabelValueActive(ctx context.Context, name, value string) (bool, error)
 }
 
 // nativeMatchersIndex is an index that has its own selection by matchers, better than assembling one from its postings.

@@ -305,10 +305,8 @@ func countLabelValueSeries(
 	return count, nil
 }
 
-// labelValuesCountIndex is an index of an engine that counts the series of each value of labels among a selector's,
-// counting only the ones ingested since cutoffMs, math.MinInt64 for all.
 type labelValuesCountIndex interface {
-	LabelValuesCounts(ctx context.Context, names []string, matchers []*labels.Matcher, cutoffMs int64) (map[string]map[string]uint64, error)
+	LabelValuesCounts(ctx context.Context, names []string, matchers []*labels.Matcher, activeOnly bool) (map[string]map[string]uint64, error)
 }
 
 // sendLabelValuesCounts sends the counts of the labels' values as labelValuesCardinality does: a label's values with

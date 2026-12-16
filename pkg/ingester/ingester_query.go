@@ -8,7 +8,6 @@ package ingester
 import (
 	"context"
 	"fmt"
-	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -433,17 +432,14 @@ func (i *Ingester) LabelNamesAndValues(request *client.LabelNamesAndValuesReques
 			return true, nil
 		}
 	case client.ACTIVE:
-		if native, ok := index.(activeLabelValueIndex); ok && !db.trackerActive() {
-			// An engine that keeps the active series in its series finds one of the value's that is, without the value's
-			// postings.
-			cutoffMs := db.activeCutoff(time.Now()).UnixMilli()
+		if fast, ok := index.(activeLabelValueIndex); ok {
 			valueFilter = func(name, value string) (bool, error) {
-				return native.IsLabelValueActive(stream.Context(), name, value, cutoffMs)
+				return fast.IsLabelValueActive(stream.Context(), name, value)
 			}
 			break
 		}
 		valueFilter = func(name, value string) (bool, error) {
-			return activeseries.IsLabelValueActive(stream.Context(), index, db.activeRefs(time.Now()), name, value)
+			return activeseries.IsLabelValueActive(stream.Context(), index, db.db.activeRefs(time.Now()), name, value)
 		}
 	default:
 		return fmt.Errorf("unknown count method %q", request.GetCountMethod())
@@ -485,14 +481,9 @@ func (i *Ingester) LabelValuesCardinality(req *client.LabelValuesCardinalityRequ
 		return err
 	}
 
-	if native, ok := idx.(labelValuesCountIndex); ok && (req.GetCountMethod() == client.IN_MEMORY || req.GetCountMethod() == client.ACTIVE && !db.trackerActive()) {
-		// An engine that keeps the active series in its series counts the values of the matchers' series in one pass, where
-		// the postings of each value were intersected with the matchers'.
-		cutoffMs := int64(math.MinInt64)
-		if req.GetCountMethod() == client.ACTIVE {
-			cutoffMs = db.activeCutoff(time.Now()).UnixMilli()
-		}
-		counts, err := native.LabelValuesCounts(srv.Context(), req.GetLabelNames(), matchers, cutoffMs)
+	if fast, ok := idx.(labelValuesCountIndex); ok && (req.GetCountMethod() == client.IN_MEMORY || req.GetCountMethod() == client.ACTIVE) {
+		// Avoid intersecting each value's postings with the same selector.
+		counts, err := fast.LabelValuesCounts(srv.Context(), req.GetLabelNames(), matchers, req.GetCountMethod() == client.ACTIVE)
 		if err != nil {
 			return err
 		}
@@ -504,7 +495,7 @@ func (i *Ingester) LabelValuesCardinality(req *client.LabelValuesCardinalityRequ
 	case client.IN_MEMORY:
 		postingsForMatchersFn = tsdb.PostingsForMatchers
 	case client.ACTIVE:
-		activeRefs := db.activeRefs(time.Now())
+		activeRefs := db.db.activeRefs(time.Now())
 		postingsForMatchersFn = func(ctx context.Context, ix tsdb.IndexPostingsReader, ms ...*labels.Matcher) (index.Postings, error) {
 			postings, err := tsdb.PostingsForMatchers(ctx, ix, ms...)
 			if err != nil {
@@ -538,7 +529,7 @@ func createUserStats(db *userTSDB, req *client.UserStatsRequest) (*client.UserSt
 	case client.IN_MEMORY:
 		series = db.Head().NumSeries()
 	case client.ACTIVE:
-		series = uint64(db.activeSeriesTotal(time.Now()))
+		series = uint64(db.db.activeSeriesTotal(time.Now()))
 	default:
 		return nil, fmt.Errorf("unknown count method %q", req.GetCountMethod())
 	}
