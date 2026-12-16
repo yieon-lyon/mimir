@@ -21,6 +21,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 
 	"github.com/grafana/mimir/pkg/cardinality"
+	"github.com/grafana/mimir/pkg/compartments"
 	"github.com/grafana/mimir/pkg/distributor"
 	ingester_client "github.com/grafana/mimir/pkg/ingester/client"
 	"github.com/grafana/mimir/pkg/querier/api"
@@ -49,6 +50,9 @@ func LabelNamesCardinalityHandler(d Distributor, limits *validation.Overrides) h
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
+		}
+		if cardinalityRequest.ReadCompartment != nil {
+			ctx = compartments.ContextWithReadCompartment(ctx, *cardinalityRequest.ReadCompartment)
 		}
 		response, err := d.LabelNamesAndValues(ctx, cardinalityRequest.Matchers, cardinalityRequest.CountMethod)
 		if err != nil {
@@ -85,6 +89,9 @@ func LabelValuesCardinalityHandler(d Distributor, limits *validation.Overrides) 
 			return
 		}
 
+		if cardinalityRequest.ReadCompartment != nil {
+			ctx = compartments.ContextWithReadCompartment(ctx, *cardinalityRequest.ReadCompartment)
+		}
 		seriesCountTotal, cardinalityResponse, err := d.LabelValuesCardinality(ctx, cardinalityRequest.LabelNames, cardinalityRequest.Matchers, cardinalityRequest.CountMethod)
 		if err != nil {
 			if errors.Is(err, distributor.ErrResponseTooLarge) {

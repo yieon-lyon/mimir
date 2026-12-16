@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/grafana/mimir/pkg/cardinality"
+	"github.com/grafana/mimir/pkg/compartments"
 	pkg_distributor "github.com/grafana/mimir/pkg/distributor"
 	"github.com/grafana/mimir/pkg/ingester/client"
 	"github.com/grafana/mimir/pkg/querier/api"
@@ -123,6 +124,62 @@ func TestLabelNamesCardinalityHandler_MatchersTest(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, http.StatusOK, recorder.Result().StatusCode, "unexpected error %v", string(bodyContent))
 			distributor.AssertCalled(t, "LabelNamesAndValues", mock.Anything, data.expectedMatchers, cardinality.InMemoryMethod)
+		})
+	}
+}
+
+func TestCardinalityHandlers_ReadCompartment(t *testing.T) {
+	hasReadCompartment := func(expectedReadCompartment int, expectedSet bool) any {
+		return mock.MatchedBy(func(ctx context.Context) bool {
+			readCompartment, ok := compartments.ReadCompartmentFromContext(ctx)
+			return ok == expectedSet && readCompartment == expectedReadCompartment
+		})
+	}
+
+	for name, tc := range map[string]struct {
+		query                   string
+		expectedReadCompartment int
+		expectedSet             bool
+	}{
+		"without read compartment": {
+			query: "",
+		},
+		"with read compartment": {
+			query:                   "&read_compartment=1",
+			expectedReadCompartment: 1,
+			expectedSet:             true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := user.InjectOrgID(t.Context(), "team-a")
+
+			t.Run("label names", func(t *testing.T) {
+				distributor := &mockDistributor{}
+				distributor.On("LabelNamesAndValues", hasReadCompartment(tc.expectedReadCompartment, tc.expectedSet), mock.Anything, mock.Anything).Return(&client.LabelNamesAndValuesResponse{}, nil)
+				handler := createEnabledHandler(t, LabelNamesCardinalityHandler, distributor)
+
+				request, err := http.NewRequestWithContext(ctx, "GET", "/ignored-url?limit=1"+tc.query, http.NoBody)
+				require.NoError(t, err)
+				recorder := httptest.NewRecorder()
+				handler.ServeHTTP(recorder, request)
+
+				require.Equal(t, http.StatusOK, recorder.Result().StatusCode)
+				distributor.AssertExpectations(t)
+			})
+
+			t.Run("label values", func(t *testing.T) {
+				distributor := &mockDistributor{}
+				distributor.On("LabelValuesCardinality", hasReadCompartment(tc.expectedReadCompartment, tc.expectedSet), mock.Anything, mock.Anything, mock.Anything).Return(uint64(0), &client.LabelValuesCardinalityResponse{}, nil)
+				handler := createEnabledHandler(t, LabelValuesCardinalityHandler, distributor)
+
+				request, err := http.NewRequestWithContext(ctx, "GET", "/ignored-url?label_names[]=foo"+tc.query, http.NoBody)
+				require.NoError(t, err)
+				recorder := httptest.NewRecorder()
+				handler.ServeHTTP(recorder, request)
+
+				require.Equal(t, http.StatusOK, recorder.Result().StatusCode)
+				distributor.AssertExpectations(t)
+			})
 		})
 	}
 }
