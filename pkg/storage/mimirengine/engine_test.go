@@ -2036,15 +2036,11 @@ func TestEngineIndexLabelValueActiveAsByItsPostings(t *testing.T) {
 		}
 	}
 	e.DeactivateSeries(inactive)
-	ix, err := e.Index()
-	require.NoError(t, err)
-	native := ix.(interface {
-		IsLabelValueActive(context.Context, string, string, int64) (bool, error)
-	})
+	ix := e.IndexAt(4000)
 	check := func(name, value string) {
 		expected, err := activeseries.IsLabelValueActive(context.Background(), ix, engineActiveRefs{e, 4000}, name, value)
 		require.NoError(t, err)
-		got, err := native.IsLabelValueActive(context.Background(), name, value, 4000)
+		got, err := ix.IsLabelValueActive(context.Background(), name, value)
 		require.NoError(t, err)
 		require.Equal(t, expected, got, "%s=%s", name, value)
 	}
@@ -2057,7 +2053,7 @@ func TestEngineIndexLabelValueActiveAsByItsPostings(t *testing.T) {
 		require.NoError(t, err)
 		check("job", "job-0")
 		check("job", "job-2")
-		late, err := native.IsLabelValueActive(t.Context(), "job", "job-0", 5001)
+		late, err := e.IndexAt(5001).IsLabelValueActive(t.Context(), "job", "job-0")
 		require.NoError(t, err)
 		require.False(t, late)
 	}

@@ -1415,12 +1415,18 @@ func (e *Engine) ForEachShardHash(fn func(refs []storage.SeriesRef, shardHashes 
 
 // Index returns a reader of the head's index, like the head's.
 func (e *Engine) Index() (tsdb.IndexReader, error) {
-	return &engineIndex{e: e}, nil
+	return e.IndexAt(0), nil
+}
+
+// IndexAt keeps a single activity cutoff across the lookups in a request.
+func (e *Engine) IndexAt(cutoffMs int64) *engineIndex {
+	return &engineIndex{e: e, activeCutoffMs: cutoffMs}
 }
 
 // engineIndex reads the head's series: postings list series references in increasing order.
 type engineIndex struct {
-	e *Engine
+	activeCutoffMs int64
+	e              *Engine
 	// The postings of every value of a label, built once a reader asks for a second of its values, as the ingester's
 	// label APIs ask for each value of each label in turn: each was a pass over the label's series, with every shard
 	// locked. A reader lasts a request, so they are as of its first lookup of the label.
@@ -1907,10 +1913,8 @@ func (ix *engineIndex) metricPostings(name string) []storage.SeriesRef {
 	return refs
 }
 
-// LabelValuesCounts returns how many head series matching matchers have each value of each of the labels, counting only
-// the ones ingested since cutoffMs, math.MinInt64 for all of them: what the cardinality API counts with the postings of
-// each value and the matchers', from one pass over the matchers' series.
-func (ix *engineIndex) LabelValuesCounts(ctx context.Context, names []string, matchers []*promlabels.Matcher, cutoffMs int64) (map[string]map[string]uint64, error) {
+// LabelValuesCounts counts all requested labels in one pass over the matching series.
+func (ix *engineIndex) LabelValuesCounts(ctx context.Context, names []string, matchers []*promlabels.Matcher, activeOnly bool) (map[string]map[string]uint64, error) {
 	compiled, err := compilePromMatchers(nil, matchers)
 	if err != nil {
 		return nil, err
@@ -1936,7 +1940,7 @@ func (ix *engineIndex) LabelValuesCounts(ctx context.Context, names []string, ma
 		if visited++; visited%checkContextEvery == 0 && ctx.Err() != nil {
 			return
 		}
-		if cutoffMs != math.MinInt64 && !entry.series.isActive(cutoffMs) {
+		if activeOnly && !entry.series.isActive(ix.activeCutoffMs) {
 			return
 		}
 		for _, w := range wanted {
@@ -1947,7 +1951,7 @@ func (ix *engineIndex) LabelValuesCounts(ctx context.Context, names []string, ma
 			}
 		}
 	})
-	if cutoffMs == math.MinInt64 {
+	if !activeOnly {
 		// Prometheus's head still counts the series the engine evicted for being idle, once: those that took samples
 		// again are in memory too.
 		ix.forEachIdleEvictedIn(compiled, func(series *coldSeries, t *tenant, hash uint64) {
@@ -1975,11 +1979,11 @@ func (ix *engineIndex) LabelValuesCounts(ctx context.Context, names []string, ma
 const checkContextEvery = 1 << 14
 
 // ActiveSeriesMatching calls visit with the labels of each head series matching matchers that was ingested since
-// cutoffMs, as the active series API lists them from the matchers' postings and the active series, and with its native
+// the cutoff, as the active series API lists them from the matchers' postings and the active series, and with its native
 // histogram bucket count: with nativeHistograms, only the series whose last samples were native histograms. The labels
 // point into the series' own, which are their own allocations, from a slice that is reused once visit returns; visit
 // isn't called with a shard locked.
-func (ix *engineIndex) ActiveSeriesMatching(ctx context.Context, matchers []*promlabels.Matcher, cutoffMs int64, nativeHistograms bool, visit func(lbls []mimirpb.LabelAdapter, buckets int) error) error {
+func (ix *engineIndex) ActiveSeriesMatching(ctx context.Context, matchers []*promlabels.Matcher, nativeHistograms bool, visit func(lbls []mimirpb.LabelAdapter, buckets int) error) error {
 	compiled, err := compilePromMatchers(nil, matchers)
 	if err != nil {
 		return err
@@ -1988,7 +1992,7 @@ func (ix *engineIndex) ActiveSeriesMatching(ctx context.Context, matchers []*pro
 	defer scratch.give()
 	ix.forEachMatching(compiled, func(entry *seriesEntry) {
 		series := &entry.series
-		if !series.isActive(cutoffMs) {
+		if !series.isActive(ix.activeCutoffMs) {
 			return
 		}
 		buckets := 0
@@ -2049,9 +2053,9 @@ func (s *activeScratch) give() {
 	activeScratches.Put(s)
 }
 
-// IsLabelValueActive reports whether a head series with the label's value was ingested since cutoffMs, as the ingester's
+// IsLabelValueActive reports whether a head series with the label's value was ingested since the cutoff, as the ingester's
 // active series check of the value's postings does, stopping at the first.
-func (ix *engineIndex) IsLabelValueActive(_ context.Context, name, value string, cutoffMs int64) (bool, error) {
+func (ix *engineIndex) IsLabelValueActive(_ context.Context, name, value string) (bool, error) {
 	id, known := labels.Lookup(name)
 	if !known {
 		return false, nil
@@ -2068,7 +2072,7 @@ func (ix *engineIndex) IsLabelValueActive(_ context.Context, name, value string,
 		shard.RLock()
 		if t := ix.e.tenant(index); t != nil {
 			if entry, ok := ix.e.lookupLocked(t, ref); ok {
-				active = entry.series.isActive(cutoffMs)
+				active = entry.series.isActive(ix.activeCutoffMs)
 			}
 		}
 		shard.RUnlock()
@@ -2083,7 +2087,7 @@ func (ix *engineIndex) IsLabelValueActive(_ context.Context, name, value string,
 				if groupID, ok := t.series.names[value]; ok {
 					entries := t.series.groups[groupID].entries
 					for i := range entries {
-						if entries[i].series.isActive(cutoffMs) {
+						if entries[i].series.isActive(ix.activeCutoffMs) {
 							active = true
 							break
 						}
@@ -2101,7 +2105,7 @@ func (ix *engineIndex) IsLabelValueActive(_ context.Context, name, value string,
 	var one [1]seriesRef
 	// A posting holds a value's hash: collisions are checked against the labels.
 	visit := func(entry *seriesEntry) bool {
-		if entry.series.isActive(cutoffMs) {
+		if entry.series.isActive(ix.activeCutoffMs) {
 			if v, ok := labelValue(entry.labels, id); ok && v == value {
 				active = true
 				return false

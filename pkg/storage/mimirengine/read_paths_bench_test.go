@@ -88,7 +88,7 @@ func BenchmarkReadPaths(b *testing.B) {
 					b.Fatal(err)
 				}
 				for _, v := range values {
-					if ok, _ := ix.IsLabelValueActive(b.Context(), name, v, 0); ok {
+					if ok, _ := ix.IsLabelValueActive(b.Context(), name, v); ok {
 						count++
 					}
 				}

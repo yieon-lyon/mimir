@@ -23,9 +23,8 @@ import (
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb"
 	"github.com/prometheus/prometheus/tsdb/chunks"
+	"go.uber.org/atomic"
 
-	"github.com/grafana/mimir/pkg/ingester/activeseries"
-	asmodel "github.com/grafana/mimir/pkg/ingester/activeseries/model"
 	"github.com/grafana/mimir/pkg/storage/ingest"
 	"github.com/grafana/mimir/pkg/storage/mimirengine"
 	mimir_tsdb "github.com/grafana/mimir/pkg/storage/tsdb"
@@ -34,7 +33,7 @@ import (
 // mimirengineEngine is pkg/storage/mimirengine as a tenantEngine. It writes no Prometheus blocks:
 // series leaving the head go to its own cold blocks, which it queries and expires itself.
 type mimirengineEngine struct {
-	*mimirengine.Engine
+	*mimirengineHead
 	// The time range of a block, which a flush compacts the head by.
 	blockDuration int64
 	// Head compactions that moved the head's min time, which is when Prometheus writes a block.
@@ -76,6 +75,7 @@ func (f mimirEngineFactory) open(options tenantEngineOpenOptions) (tenantEngine,
 
 	// The ingester's memory series metrics are the TSDB head's, which the engine has to provide.
 	callback := &countingSeriesCallback{
+		seriesDeleted:           &userDB.seriesDeleted,
 		SeriesLifecycleCallback: opts.SeriesLifecycleCallback,
 		created: promauto.With(reg).NewCounter(prometheus.CounterOpts{
 			Name: "prometheus_tsdb_head_series_created_total",
@@ -110,16 +110,19 @@ func (f mimirEngineFactory) open(options tenantEngineOpenOptions) (tenantEngine,
 		Name: "prometheus_tsdb_compactions_total",
 		Help: "Total number of compactions that were executed for the partition.",
 	})
-	tenantEngine := mimirengineEngine{Engine: engine, blockDuration: opts.MinBlockDuration, compactions: compactions}
+	head := &mimirengineHead{Engine: engine, enabled: userDB.cfg.ActiveSeriesMetrics.Enabled, idleTimeout: userDB.cfg.ActiveSeriesMetrics.IdleTimeout}
+	tenantEngine := mimirengineEngine{mimirengineHead: head, blockDuration: opts.MinBlockDuration, compactions: compactions}
 	// Compact restored data before admitting writes, even if the opening request is canceled.
 	if err := tenantEngine.Compact(context.Background()); err != nil {
 		return nil, errors.Join(fmt.Errorf("failed to compact MimirEngine: %s: %w", options.dir, err), engine.Abandon())
 	}
+	head.reloadActiveSeriesConfig(options.limits.ActiveSeriesCustomTrackersConfig(userDB.userID), options.costTracker)
 	return tenantEngine, nil
 }
 
 // countingSeriesCallback counts the series the engine creates and removes, like the TSDB head's metrics.
 type countingSeriesCallback struct {
+	seriesDeleted *atomic.Bool
 	tsdb.SeriesLifecycleCallback
 	created, removed prometheus.Counter
 }
@@ -131,6 +134,10 @@ func (c *countingSeriesCallback) PostCreation(lset labels.Labels) {
 
 func (c *countingSeriesCallback) PostDeletion(deleted map[chunks.HeadSeriesRef]labels.Labels) {
 	c.removed.Add(float64(len(deleted)))
+	// Idle eviction can remove series without advancing the head's minimum timestamp.
+	if len(deleted) > 0 {
+		c.seriesDeleted.Store(true)
+	}
 	c.SeriesLifecycleCallback.PostDeletion(deleted)
 }
 
@@ -205,72 +212,18 @@ func (e mimirengineEngine) NewestDataTime() int64 {
 }
 
 func (e mimirengineEngine) Head() engineHead {
-	return mimirengineHead{e.Engine}
+	return e.mimirengineHead
 }
 
-type mimirengineHead struct {
-	*mimirengine.Engine
-}
-
-var _ activeSeriesHead = mimirengineHead{}
-
-func (h mimirengineHead) ActiveSeries(cutoff time.Time) activeCounts {
-	counts := h.Engine.ActiveSeries(cutoff.UnixMilli())
-	out := activeCounts{Total: int(counts.Total), OTLP: int(counts.OTLP), NativeHistograms: int(counts.NativeHistograms), NativeHistogramBuckets: int(counts.NativeHistogramBuckets), Trackers: make([]trackerCounts, len(counts.Trackers))}
-	for i, tracker := range counts.Trackers {
-		out.Trackers[i] = trackerCounts{Total: int(tracker.Total), NativeHistograms: int(tracker.NativeHistograms), NativeHistogramBuckets: int(tracker.NativeHistogramBuckets)}
-	}
-	return out
-}
-
-func (h mimirengineHead) SetActiveTrackers(matchers *asmodel.Matchers) {
-	names := matchers.MatcherNames()
-	h.Engine.SetActiveTrackers(mimirengine.ActiveTrackers{Count: len(names), Match: func(lset labels.Labels) []uint16 {
-		matches := matchers.Matches(lset)
-		out := make([]uint16, matches.Len())
-		for i := range out {
-			out[i] = matches.Get(i)
-		}
-		return out
-	}})
-}
-
-func (h mimirengineHead) SetCostAttribution(sink costAttributionSink) {
-	h.Engine.SetCostAttribution(sink)
-}
-
-func (h mimirengineHead) DeactivateSeries(refs []storage.SeriesRef) { h.Engine.DeactivateSeries(refs) }
-func (h mimirengineHead) DeactivateAll()                            { h.Engine.DeactivateAll() }
-
-func (h mimirengineHead) ActiveRefs(cutoff time.Time) activeseries.ActiveRefs {
-	return activeRefs{h.Engine, cutoff.UnixMilli()}
-}
-
-// activeRefs answers for the series of an engine that were ingested at or after a time.
-type activeRefs struct {
-	engine   *mimirengine.Engine
-	cutoffMs int64
-}
-
-func (a activeRefs) ContainsRef(ref storage.SeriesRef) bool {
-	active, _, _ := a.engine.IsActive(ref, a.cutoffMs)
-	return active
-}
-
-func (a activeRefs) NativeHistogramBuckets(ref storage.SeriesRef) (int, bool) {
-	active, buckets, histogram := a.engine.IsActive(ref, a.cutoffMs)
-	return buckets, active && histogram
-}
-
-func (h mimirengineHead) TimeBounds() timeBounds {
+func (h *mimirengineHead) TimeBounds() timeBounds {
 	return timeBounds{MinTime: h.MinTime(), MaxTime: h.MaxTime(), MinOOOTime: h.MinOOOTime(), MaxOOOTime: h.MaxOOOTime()}
 }
 
-func (h mimirengineHead) MinInOrderAppendTime() (int64, bool) {
+func (h *mimirengineHead) MinInOrderAppendTime() (int64, bool) {
 	return h.AppendableMinValidTime()
 }
 
-func (h mimirengineHead) Ownership(owned ring.TokenRanges, onNonOwned func(storage.SeriesRef)) int {
+func (h *mimirengineHead) Ownership(owned ring.TokenRanges, onNonOwned func(storage.SeriesRef)) int {
 	count := 0
 	h.ForEachSecondaryHash(func(refs []chunks.HeadSeriesRef, secondaryHashes []uint32) {
 		for i, hash := range secondaryHashes {
@@ -285,7 +238,7 @@ func (h mimirengineHead) Ownership(owned ring.TokenRanges, onNonOwned func(stora
 }
 
 // Sync is the engine's durability point, which is nothing: it has no log, and what a crash loses comes back from Kafka.
-func (h mimirengineHead) Sync() error {
+func (h *mimirengineHead) Sync() error {
 	return h.FsyncWLSegments()
 }
 

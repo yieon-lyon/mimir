@@ -15,7 +15,9 @@ import (
 	"github.com/prometheus/prometheus/tsdb/index"
 	"github.com/thanos-io/objstore"
 
+	"github.com/grafana/mimir/pkg/costattribution"
 	"github.com/grafana/mimir/pkg/ingester/activeseries"
+	asmodel "github.com/grafana/mimir/pkg/ingester/activeseries/model"
 	"github.com/grafana/mimir/pkg/mimirpb"
 	mimir_storage "github.com/grafana/mimir/pkg/storage"
 	util_log "github.com/grafana/mimir/pkg/util/log"
@@ -29,6 +31,7 @@ type tenantEngineFactory interface {
 }
 
 type tenantEngineOpenOptions struct {
+	costTracker        *costattribution.ActiveSeriesTracker
 	userDB             *userTSDB
 	dir                string
 	logger             log.Logger
@@ -40,6 +43,7 @@ type tenantEngineOpenOptions struct {
 }
 
 type tenantEngine interface {
+	activeSeriesTracking
 	Head() engineHead
 
 	// NewestDataTime returns the latest head or persisted-data time in milliseconds,
@@ -104,7 +108,6 @@ type ingestContext struct {
 	stats              *pushStats
 	errProcessor       *mimir_storage.SoftAppendErrorProcessor
 	updateFirstPartial func(sampler *util_log.Sampler, errFn softErrorFunction)
-	activeSeries       *activeseries.ActiveSeries
 	isOTLP             bool
 }
 
@@ -150,4 +153,30 @@ func mustIndex(head engineHead) tsdb.IndexReader {
 		panic(err)
 	}
 	return idx
+}
+
+// activeCounts are the active series, in all and by custom tracker, in the order of the trackers.
+type activeCounts struct {
+	Total, OTLP, NativeHistograms, NativeHistogramBuckets int
+	Trackers                                              []trackerCounts
+}
+
+type trackerCounts struct {
+	Total, NativeHistograms, NativeHistogramBuckets int
+}
+
+// activeSeriesCounts and purgeAndCountActiveSeries expire idle series. Totals and refs must
+// keep the last purge boundary so reads agree between metrics updates.
+type activeSeriesTracking interface {
+	purgeAndCountActiveSeries(now time.Time) int
+	activeSeriesCounts(now time.Time) activeCounts
+	activeSeriesTotal(now time.Time) int
+	activeRefs(now time.Time) activeseries.ActiveRefs
+
+	// Return the previous names on matcher changes so stale metrics can be removed after refresh.
+	reloadActiveSeriesConfig(cfg asmodel.CustomTrackersConfig, cost *costattribution.ActiveSeriesTracker) []string
+	activeSeriesMatcherNames() []string
+	activeSeriesAttributionFailures() float64
+	deactivateAllSeries()
+	deactivateNonOwnedSeries(owned ring.TokenRanges, nonOwned map[storage.SeriesRef]struct{}) int
 }

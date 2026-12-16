@@ -5,7 +5,6 @@ package mimirengine
 import (
 	"context"
 	"fmt"
-	"math"
 	"testing"
 
 	promlabels "github.com/prometheus/prometheus/model/labels"
@@ -99,8 +98,8 @@ func TestHeadLabelLookupsSeeIdleEvictedSeriesLikePrometheus(t *testing.T) {
 		require.Equal(t, lookups(referenceIndex), lookups(engineIndex), msg)
 		require.Equal(t, ranged(reference), ranged(engine), msg)
 		engineCounts, err := engineIndex.(interface {
-			LabelValuesCounts(context.Context, []string, []*promlabels.Matcher, int64) (map[string]map[string]uint64, error)
-		}).LabelValuesCounts(ctx, []string{"pod"}, nil, math.MinInt64)
+			LabelValuesCounts(context.Context, []string, []*promlabels.Matcher, bool) (map[string]map[string]uint64, error)
+		}).LabelValuesCounts(ctx, []string{"pod"}, nil, false)
 		require.NoError(t, err)
 		require.Equal(t, counts(referenceIndex), engineCounts["pod"], msg)
 		require.NoError(t, referenceIndex.Close())

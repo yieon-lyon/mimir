@@ -31,6 +31,7 @@ import (
 	"go.uber.org/atomic"
 	"google.golang.org/grpc"
 
+	asmodel "github.com/grafana/mimir/pkg/ingester/activeseries/model"
 	"github.com/grafana/mimir/pkg/ingester/client"
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/storage/ingest"
@@ -527,7 +528,7 @@ func TestIngester_MimirEngineIngestsAnExistingAndNewSeriesFromOneRecord(t *testi
 	require.NotNil(t, record)
 	record.Release()
 	require.NoError(t, i.IngestRecord(ctx, content, 2))
-	require.Equal(t, 2, db.activeSeriesCounts(time.Now()).Total)
+	require.Equal(t, 2, db.db.activeSeriesCounts(time.Now()).Total)
 
 	q, err := db.ChunkQuerier(now, now+1)
 	require.NoError(t, err)
@@ -914,5 +915,58 @@ func TestIngester_MimirEngineKeepsTheSamplesReplayedAfterACheckpointWhenTheResto
 		require.Equal(t, expected, timestamps, name)
 		require.False(t, set.Next())
 		require.NoError(t, set.Err())
+	}
+}
+
+func TestMimirEngineActiveSeriesCutoff(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("enabled=%t", enabled), func(t *testing.T) {
+			cfg := defaultIngesterTestConfig(t)
+			cfg.BlocksStorageConfig.TSDB.Engine = mimir_tsdb.EngineMimirEngine
+			cfg.ActiveSeriesMetrics.Enabled = enabled
+			cfg.ActiveSeriesMetrics.IdleTimeout = time.Hour
+			i := requireActiveIngesterWithBlocksStorage(t, cfg, prometheus.NewRegistry())
+			ctx := user.InjectOrgID(t.Context(), userID)
+			_, err := i.Push(ctx, mockWriteRequest(t, labels.FromStrings("__name__", "requests", "job", "api"), 1, time.Now().UnixMilli()))
+			require.NoError(t, err)
+			db := i.getTSDB(userID).engine()
+			custom, err := asmodel.NewCustomTrackersConfig(map[string]string{"api": `{job="api"}`})
+			require.NoError(t, err)
+			require.Empty(t, db.reloadActiveSeriesConfig(custom, nil))
+			now := time.Now()
+			check := func(want int) {
+				t.Helper()
+				counts := db.activeSeriesCounts(now)
+				require.Equal(t, want, counts.Total)
+				require.Equal(t, []trackerCounts{{Total: want}}, counts.Trackers)
+				idx, err := db.Head().Index()
+				require.NoError(t, err)
+				defer idx.Close()
+				active, err := idx.(activeLabelValueIndex).IsLabelValueActive(ctx, "job", "api")
+				require.NoError(t, err)
+				require.Equal(t, want > 0, active)
+				for _, activeOnly := range []bool{false, true} {
+					values, err := idx.(labelValuesCountIndex).LabelValuesCounts(ctx, []string{"job"}, nil, activeOnly)
+					require.NoError(t, err)
+					if activeOnly {
+						require.Equal(t, uint64(want), values["job"]["api"])
+					} else {
+						require.Equal(t, uint64(1), values["job"]["api"])
+					}
+				}
+				srv := &mockActiveSeriesServer{ctx: ctx}
+				require.NoError(t, i.ActiveSeries(&client.ActiveSeriesRequest{Matchers: []*client.LabelMatcher{{Name: "job", Value: "api", Type: client.EQUAL}}}, srv))
+				require.Len(t, srv.responses, want)
+			}
+			if enabled {
+				check(1)
+			} else {
+				check(0)
+			}
+			require.Zero(t, db.purgeAndCountActiveSeries(now.Add(2*time.Hour)))
+			// Refreshing with an earlier timestamp must not bring the expired series back.
+			check(0)
+			require.Equal(t, []string{"api"}, db.reloadActiveSeriesConfig(asmodel.CustomTrackersConfig{}, nil))
+		})
 	}
 }

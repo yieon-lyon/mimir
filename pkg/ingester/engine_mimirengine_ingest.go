@@ -12,7 +12,6 @@ import (
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
-	"github.com/prometheus/prometheus/tsdb"
 
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/storage/ingest"
@@ -38,7 +37,7 @@ func (e mimirengineEngine) Ingest(ctx *ingestContext, timeseries []mimirpb.Preal
 
 	if len(floats) > 0 {
 		sink := newMimirEngineFloatSink(ctx, func(index int) []mimirpb.LabelAdapter { return timeseries[index].Labels })
-		defer sink.close()
+
 		leftover, ingested, err := e.AppendFloats(timeseries, floats, remaining, minTime, maxTime, ctx.startAppend.UnixMilli(), ctx.isOTLP, sink)
 		ctx.stats.succeededSamplesCount += ingested
 		if err != nil {
@@ -102,7 +101,6 @@ func (r mimirengineRecord) ingest(ctx *ingestContext, _ tenantEngine) error {
 		labels, _ := r.Series(index)
 		return labels
 	})
-	defer sink.close()
 
 	leftover, ingested, err := r.engine.AppendRW2(r.RW2Record, minTime, maxTime, ctx.startAppend.UnixMilli(), ctx.isOTLP, sink)
 	ctx.stats.succeededSamplesCount += ingested
@@ -149,7 +147,7 @@ func (e mimirengineEngine) ingestThroughAppender(ctx *ingestContext, timeseries 
 	var ingested []mimirengine.IngestedSeries
 	err := ctx.i.pushSamplesToAppender(
 		ctx.userID, timeseries, app, ctx.startAppend, ctx.stats, ctx.errProcessor,
-		ctx.updateFirstPartial, ctx.activeSeries, ctx.i.limits.OutOfOrderTimeWindow(ctx.userID),
+		ctx.updateFirstPartial, nil, ctx.i.limits.OutOfOrderTimeWindow(ctx.userID),
 		minTimeAvailable, minTime, ctx.isOTLP, func(ref storage.SeriesRef, buckets int) {
 			ingested = append(ingested, mimirengine.IngestedSeries{Ref: ref, HistogramBuckets: buckets})
 		},
@@ -174,21 +172,10 @@ func (e mimirengineEngine) ingestThroughAppender(ctx *ingestContext, timeseries 
 type mimirengineFloatSink struct {
 	ctx    *ingestContext
 	labels func(index int) []mimirpb.LabelAdapter
-	index  tsdb.IndexReader
 }
 
 func newMimirEngineFloatSink(ctx *ingestContext, labels func(int) []mimirpb.LabelAdapter) mimirengineFloatSink {
-	sink := mimirengineFloatSink{ctx: ctx, labels: labels}
-	if ctx.activeSeries != nil {
-		sink.index = mustIndex(ctx.i.getTSDB(ctx.userID).Head())
-	}
-	return sink
-}
-
-func (s mimirengineFloatSink) close() {
-	if s.index != nil {
-		_ = s.index.Close()
-	}
+	return mimirengineFloatSink{ctx: ctx, labels: labels}
 }
 
 func (s mimirengineFloatSink) Error(index int, err error, timestampMs int64) bool {
@@ -198,13 +185,8 @@ func (s mimirengineFloatSink) Error(index int, err error, timestampMs int64) boo
 	return soft || errors.Is(err, globalerror.SampleTooFarInPast)
 }
 
-func (s mimirengineFloatSink) NeedsLabels() bool { return s.ctx.activeSeries != nil }
-
-func (s mimirengineFloatSink) Ingested(_ int, labels labels.Labels, ref storage.SeriesRef) {
-	if s.ctx.activeSeries != nil {
-		s.ctx.activeSeries.UpdateSeries(labels, ref, s.ctx.startAppend, -1, s.ctx.isOTLP, s.index)
-	}
-}
+func (s mimirengineFloatSink) NeedsLabels() bool                              { return false }
+func (s mimirengineFloatSink) Ingested(int, labels.Labels, storage.SeriesRef) {}
 
 var _ tenantEngine = mimirengineEngine{}
 var _ directIngestRecord = mimirengineRecord{}
